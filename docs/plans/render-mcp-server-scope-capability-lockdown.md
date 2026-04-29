@@ -255,6 +255,226 @@ Automated tests:
 
 CI: existing `workflows/go-test.yaml` already runs `go test ./...`. New tests will run automatically.
 
+## Implementation roadmap
+
+### Pre-flight
+
+Before the first implementation commit, address these environment gotchas:
+
+1. **Go is not installed in the Moat container** (`go` command not on PATH; verified). Two options:
+   - **Local install**: download Go 1.26 from go.dev, extract to `/usr/local/go`, add to PATH for the session. Lets us iterate with `go build` / `go test` between commits.
+   - **CI-only**: skip local validation; push and let GitHub Actions run `go build -v ./...` and `go test`. Faster but blind to syntax errors until CI runs (~1-2 min per push).
+
+   **Recommended:** local install. Cost is one `curl + tar` upfront; benefit is catching dumb mistakes immediately.
+
+2. **CI uses Go 1.22 but `go.mod` declares Go 1.26.** This may "just work" via the toolchain directive — Go 1.21+ auto-downloads the version specified in `go.mod`. Verify on the first push that CI passes. If not, bump `workflows/go-test.yaml:18-19` to `go-version: 1.26` in this same PR.
+
+3. **Pre-commit hook expects `/workspace/test_runner.sh`** (which does not exist). All commits in this PR will need `--no-verify` (pre-authorized for plan PR; confirm before each implementation commit). Do not add a `test_runner.sh` to satisfy the hook — that's repo-level infrastructure that doesn't belong in this feature PR.
+
+4. **Counterfeiter fake regeneration.** Several `repo.go` files declare `//go:generate go tool counterfeiter ...` directives (e.g., `pkg/service/repo.go:12`, `pkg/postgres/repo.go:12`, `pkg/keyvalue/repo.go:11`). After modifying any interface used by these directives, run `go generate ./pkg/...` and commit the regenerated `pkg/fakes/*_gen.go` alongside the interface change.
+
+### Commit 1 — Foundation packages (zero impact on existing code)
+
+All new files; no signature changes to existing public APIs. Should compile and pass tests on top of `main` without further changes.
+
+**Add:**
+- `pkg/policy/policy.go` — `Capability` const block, `Policy` struct (fields per Design), `func (Policy) Allows(...Capability) bool`, `func (Policy) Validate() error`, `func LoadFromFlagsAndEnv(*pflag.FlagSet) Policy`
+- `pkg/policy/policy_test.go` — table tests: every (policy × capset) intersection; `Validate` rejects malformed combos
+- `pkg/redact/redact.go` — `func Scrub(string) string` with the five regex passes from Design
+- `pkg/redact/redact_test.go` — golden inputs for each pattern + a "no false positive on plain prose" case
+- `pkg/postgres/sqlguard.go` — `func IsAllowedStatement(string) error` returning a typed error if the first significant token isn't `SELECT`/`WITH`/`EXPLAIN`. Strip line comments (`-- ...`) and block comments (`/* ... */`) before tokenizing.
+- `pkg/postgres/sqlguard_test.go` — accepted/rejected cases per Verification step 7
+- `pkg/session/pinned.go` — `PinnedSession` (impl of `Session`), `NewPinnedSession(workspaceID string)`, `ContextWithPinnedSession(ctx, *PinnedSession) context.Context`. `SetWorkspace` returns `errors.New("workspace is pinned at server startup; cannot be changed")`. `GetWorkspace` returns the pinned ID.
+- `pkg/session/pinned_test.go` — get returns pinned; set errors
+- `pkg/validate/scope.go` — `var ErrOutOfScope = errors.New(...)`; `func EnvironmentMatches(ctx context.Context, environmentID *string, p policy.Policy) error` (nil ptr or matching → nil; otherwise `ErrOutOfScope` wrapped with the IDs)
+- `pkg/validate/scope_test.go` — happy/error cases
+- `pkg/audit/audit.go` — `Event` struct; `Log(ctx, Event)` writes one JSON line to a configurable `io.Writer` (defaults to `os.Stderr`); `func Wrap(t server.ServerTool, caps []policy.Capability, p policy.Policy) server.ServerTool` returns a new ServerTool whose handler:
+  1. Captures `start := time.Now()`
+  2. Calls original handler
+  3. **After** the handler returns, walks `result.Content`, replacing every `mcp.TextContent.Text` with `redact.Scrub(text)` — this is the single redaction seam, no per-handler edits needed.
+  4. Calls `Log` with the resulting Event (tool name, caps, policy summary, session ID from `server.ClientSessionFromContext`, user-agent + forwarded-for from `httpcontext.FromContext`, outcome, duration_ms). **Never logs `req.Params.Arguments`.**
+- `pkg/audit/audit_test.go` — wrap a stub tool; assert one log line; assert args don't appear in line; assert text content is scrubbed; assert error outcome is captured
+
+**Verify:** `go build ./...` and `go test ./...` pass. No existing files modified.
+
+**Commit message:** `feat: foundational packages for policy, audit, redact, scope, sqlguard, pinned-session`
+
+### Commit 2 — Repo-layer environment scope enforcement
+
+Every domain `Repo` gains a `policy policy.Policy` field. List endpoints stamp `EnvironmentId`. Get/use endpoints validate `EnvironmentId` of the returned resource against the policy.
+
+**Modify constructors** (every existing call site must pass a `Policy`; for transitional safety, default constructors `NewRepo(c)` keep current behavior with `Policy{}` and add `NewRepoWithPolicy(c, policy.Policy)`. Or simpler: change `NewRepo` to take both — single call site in `cmd/server.go` makes this trivial. Pick the simpler one.):
+
+- `pkg/service/repo.go` — `NewRepo(c, policy.Policy)`. In `ListServices`: `params.EnvironmentId = pointers.From(p.ScopeEnvironment)` if set. In `GetService`: after fetch, call `validate.EnvironmentMatches(ctx, resp.JSON200.EnvironmentId, p)`. The existing `*client.Service` type has `EnvironmentId *string` (verified at `pkg/client/types_gen.go:1207`).
+- `pkg/postgres/repo.go` — same shape. `*client.PostgresDetail.EnvironmentId` available.
+- `pkg/keyvalue/repo.go` — same shape. `*client.KeyValueDetail.EnvironmentId` available.
+- `pkg/deploy/repo.go` — deploys take `serviceId`. Add a `services *service.Repo` field to `deploy.Repo` (or a small interface `serviceLookup`); in `ListDeploys` and `GetDeploy`, call `services.GetService(ctx, serviceId)` first and let its built-in scope check error out. Don't double-check.
+- `pkg/logs/repo.go` — currently has no interface. Add a `LogsClient` interface (mirrors `MetricsClient` shape at `pkg/metrics/repo.go:13-25`) and a `//go:generate counterfeiter` directive. Add `lookup func(ctx, id) (envID *string, err error)` and `policy.Policy` fields. In `ListLogs` and `ListLogLabelValues`, if `p.ScopeEnvironment != ""`, iterate `params.Resource` and call `lookup` + `EnvironmentMatches` on each ID.
+- `pkg/metrics/repo.go` — `MetricsClient` interface already exists. Add `lookup` + `policy.Policy` fields. In `GetMetrics`, validate `req.ResourceID` via `lookup` + `EnvironmentMatches` before fanning out into `fetchMetric`.
+
+**Add a resolver helper** somewhere `cmd/server.go` can use it (probably `pkg/scope/resolver.go`, *not* `pkg/validate` — to avoid cyclic imports). Implements:
+
+```go
+type Resolver func(ctx context.Context, resourceID string) (envID *string, err error)
+
+func NewResolver(s *service.Repo, p *postgres.Repo, kv *keyvalue.Repo) Resolver {
+    return func(ctx context.Context, id string) (*string, error) {
+        switch {
+        case strings.HasPrefix(id, "srv-"): // service
+            ...
+        case strings.HasPrefix(id, "dpg-"), strings.HasPrefix(id, "pg-"): // postgres
+            ...
+        case strings.HasPrefix(id, "red-"), strings.HasPrefix(id, "kv-"): // keyvalue
+            ...
+        default:
+            return nil, fmt.Errorf("unknown resource ID prefix: %s", id)
+        }
+    }
+}
+```
+
+`cmd/server.go` constructs the resolver after building the three primary repos and injects into `logs.NewLogRepo` and `metrics.NewRepo`.
+
+**Regenerate fakes:** `go generate ./pkg/...` after `LogsClient` interface is added. Commit the regenerated `pkg/fakes/fakelogsclient_gen.go`.
+
+**Test additions** in each domain's existing `*_test.go`:
+- `pkg/service/repo_test.go` (new) — fake client returns a service with mismatched `EnvironmentId`; `GetService` returns `ErrOutOfScope`.
+- Same for postgres, keyvalue.
+- `pkg/logs/repo_test.go` (new) — fake `lookup` returns mismatched env for one of two resource IDs; `ListLogs` errors.
+- `pkg/metrics/repo_test.go` — extend existing `tools_test.go` style with a scope-mismatch case.
+
+**Verify:** `go build ./...` and `go test ./...` pass. The Repo signatures change but the only consumer right now is `cmd/server.go`, which gets updated in commit 4. To keep this commit self-contained, temporarily pass `policy.Policy{}` in `cmd/server.go` so the build stays green; commit 4 plumbs the real one.
+
+**Commit message:** `feat: env-scope enforcement at repo layer`
+
+### Commit 3 — Tool registration filtering + capability tags + postgres hardening
+
+This is the largest single touch by file count, but each change is mechanical: thread `policy.Policy` through, attach `[]Capability` tags, drop tools whose tags aren't allowed.
+
+**Common refactor pattern, applied per domain.** Each domain's `Tools()` is renamed to `TaggedTools()` and returns the *full* tagged set; filtering happens once in `cmd/server.go`. This lets the same loop that filters also wrap with `audit.Wrap` (commit 4) — one place that knows about both capabilities and the audit layer.
+
+```go
+// before
+func Tools(c *client.ClientWithResponses) []server.ServerTool {
+    return []server.ServerTool{
+        listFoo(repo),
+        createFoo(repo),
+    }
+}
+
+// after
+func TaggedTools(c *client.ClientWithResponses, p policy.Policy) []policy.TaggedTool {
+    repo := NewRepo(c, p)
+    return []policy.TaggedTool{
+        {Tool: listFoo(repo),   Caps: []policy.Capability{policy.CapRead}},
+        {Tool: createFoo(repo), Caps: []policy.Capability{policy.CapWrite}},
+    }
+}
+```
+
+Add `pkg/policy/filter.go`:
+
+```go
+type TaggedTool struct {
+    Tool server.ServerTool
+    Caps []Capability
+}
+
+func Filter(tools []TaggedTool, p Policy) []TaggedTool {
+    out := make([]TaggedTool, 0, len(tools))
+    for _, t := range tools {
+        if p.Allows(t.Caps...) {
+            out = append(out, t)
+        }
+    }
+    return out
+}
+```
+
+(Filter returns `[]TaggedTool`, not `[]server.ServerTool`, so the audit wrap step in commit 4 still has access to the caps.)
+
+**Files to edit (one consistent transformation each):**
+- `pkg/owner/tools.go` — add `WorkspaceMgmt` + `Read` tags; drop all three tools when `p.ScopeWorkspace != ""`. Note: `Allows` should treat `CapWorkspaceMgmt` as denied iff `p.ScopeWorkspace != ""`. This is the only "policy-state-dependent" capability — mention this carefully in `policy.Allows` docstring.
+- `pkg/service/tools.go` — capability tags per Design's matrix
+- `pkg/deploy/tools.go` — Read for both
+- `pkg/postgres/tools.go` — tags + drop `query_render_postgres` if `p.NoPostgresQuery`. **Inside the handler:** call `sqlguard.IsAllowedStatement(sqlQuery)` before `pgx.ParseConfig`; after `BeginTx`, run `tx.Exec(ctx, "SET LOCAL statement_timeout = '30s'")` before `tx.Query`. Append the security-framing sentence to the description.
+- `pkg/keyvalue/tools.go` — Write for create; Read for the rest
+- `pkg/logs/tools.go` — Read for both; append security-framing sentence to both descriptions
+- `pkg/metrics/tools.go` — Read
+
+**Test additions:**
+- `pkg/policy/filter_test.go` — table tests for each capability/policy combination
+- Per-domain `tools_test.go` — assert tool count drops correctly for `Policy{ReadOnly: true}`, `Policy{NoEnvVars: true}`, `Policy{NoPostgresQuery: true}`, `Policy{ScopeWorkspace: "tea-x"}`
+
+**Verify:** `go build ./...`, `go test ./...` pass. `cmd/server.go` still uses `Policy{}` so no behavior change in production.
+
+**Commit message:** `feat: capability-tag based tool filtering + postgres query hardening`
+
+### Commit 4 — Top-level wiring (flags + cmd/server bootstrap)
+
+The smallest commit by line count, the highest by behavioral impact. After this commit, the new flags actually do something.
+
+**Edit `main.go`:**
+- Add `pflag` declarations next to the existing `--transport`:
+  ```go
+  flag.Bool("read-only", false, "...")
+  flag.Bool("no-env-vars", false, "...")
+  flag.Bool("no-postgres-query", false, "...")
+  flag.String("scope-workspace", "", "...")
+  flag.String("scope-environment", "", "...")
+  flag.String("audit-log", "", "...")
+  ```
+- After `flag.Parse()`, build `p := policy.LoadFromFlagsAndEnv(flag.CommandLine)` and pass it into `cmd.Serve(transport, p)`.
+
+**Edit `cmd/server.go`:**
+- Change `Serve(transport string)` to `Serve(transport string, p policy.Policy)`.
+- Right after the function entry: `if err := p.Validate(); err != nil { log.Fatalf("invalid policy: %v", err) }`.
+- After client creation: log the active policy as JSON for operator audit.
+- Construct repos with `p`; build the resolver; build `logs.NewLogRepo(c, resolver, p)` and `metrics.NewRepo(c, resolver, p)`.
+- For session impl: if `p.ScopeWorkspace != ""`, replace both `session.ContextWithStdioSession` and `session.ContextWithHTTPSession(store)` with a fixed function that always sets a `*session.PinnedSession{WorkspaceID: p.ScopeWorkspace}`. This requires a small `session.PinnedHTTPContextFunc` and `session.PinnedStdioContextFunc` helper to live alongside `pinned.go`.
+- Concatenate every domain's `TaggedTools(c, p)` into a single `[]policy.TaggedTool`, run `policy.Filter(all, p)`, then for each survivor call `audit.Wrap(t.Tool, t.Caps, p)` and pass the resulting `[]server.ServerTool` to `s.AddTools(...)`. One loop, two responsibilities, both colocated.
+
+**Edit `cmd/server.go` integration test (new file `cmd/server_test.go`):**
+- Don't try to read tools back from `*server.MCPServer` — its public API exposes `AddTools` but no `GetTools` (verified via grep). Test the filter pipeline directly: build the concatenated `[]TaggedTool` list, call `policy.Filter`, then assert tool names from `t.Tool.Tool.Name` for each permutation.
+- Permutations: `Policy{}`, `{ReadOnly: true}`, `{NoEnvVars: true}`, `{NoPostgresQuery: true}`, `{ScopeWorkspace: "tea-x"}`, full lockdown (`ReadOnly + NoEnvVars + NoPostgresQuery + ScopeWorkspace + ScopeEnvironment`).
+- The `Policy{}` permutation acts as the **backwards-compat assertion** — its tool name set must equal the pre-feature set, fixed in the test as a sorted list literal of all 25 current tool names.
+
+**Verify:** every Verification scenario in this plan now exercises the actual binary. Run them manually.
+
+**Commit message:** `feat: wire policy through main and cmd/server, add tool-call audit + session pinning`
+
+### Commit 5 — README + final integration tests
+
+**Edit `README.md`:**
+- New section "Lockdown flags" listing each flag with example values.
+- New section "Recommended deployment shapes" — one process per scope; example invocations for staging-readonly + prod-readonly.
+- New section "Security note" — paste the trifecta-aware paragraph: scoping limits blast radius but does not prevent prompt injection through `list_logs` / `query_render_postgres`. Pair with network egress restriction (Moat or equivalent).
+
+**Final test additions / cleanup** if any gaps surfaced during commits 1-4.
+
+**Verify:** all of plan §Verification steps 1-9.
+
+**Commit message:** `docs: lockdown flag reference + deployment guide + security notes`
+
+### Risks and mitigations
+
+| Risk | Likelihood | Mitigation |
+|---|---|---|
+| CI Go 1.22 doesn't auto-toolchain to 1.26, build fails | Low (auto-toolchain is standard since 1.21) | If first push fails CI on toolchain: append a one-line `workflows/go-test.yaml` bump to commit 1 |
+| Counterfeiter regen produces noisy diffs | Medium | Commit regenerated fakes immediately after the interface they fake; keep them out of "code" commits |
+| `Tools(c, p)` signature change ripples into existing tests that call it directly | Medium | Existing `*_test.go` files mostly call individual `listFoo(repo)` style helpers (verified at `pkg/postgres/tools_test.go:80` and `pkg/keyvalue/tools_test.go:79`), not the `Tools()` aggregator. The signature change should be near-zero-touch on tests. |
+| HTTP transport's `ContextWithHTTPSession(store)` lookup conflicts with PinnedSession | Medium | Bypass the store entirely when scope-workspace is set: replace the context-stamping fn with one that ignores `store` and always sets a single `*PinnedSession`. Confirmed acceptable since session ID is opaque to the workspace. |
+| Audit wrap's `result.Content` walk needs to handle non-text content (images, embedded resources) | Low | Today every tool emits text only. Iterate defensively (type-switch on `mcp.Content`); ignore non-text. |
+| Redaction false positives mangle legitimate data | Medium | Mask, don't drop; preserve structure (`postgres://[REDACTED]@host`). Document patterns in `pkg/redact/doc.go` so operators can audit. |
+| `--scope-environment` requires the API to honor `environmentId` filter and to populate `environmentId` on responses | Low | Verified in plan: `pkg/client/types_gen.go:2185` accepts the filter; resource types carry the field. Worst case: list filtering returns extra results, but Get-side validation catches them. |
+| Pre-commit hook still blocks every commit | Certain | Use `--no-verify` per commit (user pre-authorized for plan PR; renew authorization once per implementation session if needed). |
+
+### Stop conditions / when to ask the user
+
+- If CI fails for a non-trivial reason (missing dependency, generator drift), pause and ask before fixing.
+- If counterfeiter generation produces unexpected interface drift (e.g., the tool re-orders methods), pause — that suggests an unexpected interface change happened.
+- If any existing test fails because of a behavior change we didn't intend, **investigate before "fixing"**. The backwards-compat assertion is the canary; if it goes red, something landed in `Policy{}`-default that shouldn't have.
+
 ## Out of scope (intentionally)
 
 - A new `list_environments` tool for operator UX (would help discover env IDs to scope to, but is tangential to the lockdown work). Note: `pkg/environment/repo.go` is already implemented but unused — we could expose it cheaply later.
